@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import './App.css'
 
-const STORAGE_KEY = 'parking-budget-v1'
+const STORAGE_KEY = 'parking-budget-v2'
 const MONTHLY_LIMIT_MINUTES = 90 * 60
 
 function getMonthKey(date = new Date()) {
@@ -17,11 +17,50 @@ function formatDateTime(value) {
   }).format(new Date(value))
 }
 
+function toDatetimeLocalValue(value) {
+  const date = new Date(value)
+  const offset = date.getTimezoneOffset()
+  const local = new Date(date.getTime() - offset * 60000)
+  return local.toISOString().slice(0, 16)
+}
+
 function formatMinutes(totalMinutes) {
   const safe = Math.max(0, Math.round(totalMinutes))
   const hours = Math.floor(safe / 60)
   const minutes = safe % 60
   return `${hours}시간 ${minutes}분`
+}
+
+function parseMinutesBetween(start, end) {
+  return Math.max(1, Math.round((new Date(end) - new Date(start)) / 60000))
+}
+
+function downloadCsv(filename, rows) {
+  const header = ['입차', '출차', '사용시간(분)', '사용시간(표시)']
+  const body = rows.map((row) => [
+    new Date(row.entryAt).toISOString(),
+    new Date(row.exitAt).toISOString(),
+    String(row.durationMinutes),
+    formatMinutes(row.durationMinutes),
+  ])
+  const csv = [header, ...body]
+    .map((line) => line.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(','))
+    .join('\n')
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+function createInitialState() {
+  return {
+    monthlyLimitMinutes: MONTHLY_LIMIT_MINUTES,
+    activeEntryAt: null,
+    recordsByMonth: {},
+  }
 }
 
 function loadState() {
@@ -34,20 +73,17 @@ function loadState() {
   }
 }
 
-function createInitialState() {
-  return {
-    monthlyLimitMinutes: MONTHLY_LIMIT_MINUTES,
-    activeEntryAt: null,
-    recordsByMonth: {},
-  }
-}
-
 function App() {
   const [appState, setAppState] = useState(() => {
     const saved = loadState()
     return saved ? { ...createInitialState(), ...saved } : createInitialState()
   })
   const [notice, setNotice] = useState('')
+  const [manualEntryAt, setManualEntryAt] = useState('')
+  const [manualExitAt, setManualExitAt] = useState('')
+  const [editingRecordId, setEditingRecordId] = useState(null)
+  const [editingEntryAt, setEditingEntryAt] = useState('')
+  const [editingExitAt, setEditingExitAt] = useState('')
   const currentMonthKey = getMonthKey()
 
   useEffect(() => {
@@ -59,6 +95,11 @@ function App() {
     [appState.recordsByMonth, currentMonthKey],
   )
 
+  const sortedMonthlyRecords = useMemo(
+    () => [...monthlyRecords].sort((a, b) => new Date(b.entryAt) - new Date(a.entryAt)),
+    [monthlyRecords],
+  )
+
   const usedMinutes = useMemo(
     () => monthlyRecords.reduce((sum, record) => sum + (record.durationMinutes ?? 0), 0),
     [monthlyRecords],
@@ -66,6 +107,16 @@ function App() {
 
   const remainingMinutes = Math.max(0, appState.monthlyLimitMinutes - usedMinutes)
   const usagePercent = Math.min(100, (usedMinutes / appState.monthlyLimitMinutes) * 100)
+
+  const updateMonthRecords = (updater) => {
+    setAppState((current) => ({
+      ...current,
+      recordsByMonth: {
+        ...current.recordsByMonth,
+        [currentMonthKey]: updater(current.recordsByMonth[currentMonthKey] ?? []),
+      },
+    }))
+  }
 
   const handleEntry = () => {
     if (appState.activeEntryAt) return
@@ -76,34 +127,95 @@ function App() {
 
   const handleExit = () => {
     if (!appState.activeEntryAt) return
-
     const exitAt = new Date().toISOString()
-    const durationMinutes = Math.max(
-      1,
-      Math.round((new Date(exitAt) - new Date(appState.activeEntryAt)) / 60000),
-    )
-
+    const durationMinutes = parseMinutesBetween(appState.activeEntryAt, exitAt)
     const newRecord = {
       id: crypto.randomUUID(),
       entryAt: appState.activeEntryAt,
       exitAt,
       durationMinutes,
     }
-
-    setAppState((current) => ({
-      ...current,
-      activeEntryAt: null,
-      recordsByMonth: {
-        ...current.recordsByMonth,
-        [currentMonthKey]: [newRecord, ...(current.recordsByMonth[currentMonthKey] ?? [])],
-      },
-    }))
-
+    updateMonthRecords((records) => [newRecord, ...records])
+    setAppState((current) => ({ ...current, activeEntryAt: null }))
     setNotice(`출차 완료 — 이번 사용 시간 ${formatMinutes(durationMinutes)}`)
+  }
+
+  const handleManualAdd = (event) => {
+    event.preventDefault()
+    if (!manualEntryAt || !manualExitAt) {
+      setNotice('수동 기록은 입차/출차 시간을 둘 다 넣어야 해.')
+      return
+    }
+    const entryAt = new Date(manualEntryAt)
+    const exitAt = new Date(manualExitAt)
+    if (entryAt >= exitAt) {
+      setNotice('출차 시간은 입차 시간보다 뒤여야 해.')
+      return
+    }
+    const newRecord = {
+      id: crypto.randomUUID(),
+      entryAt: entryAt.toISOString(),
+      exitAt: exitAt.toISOString(),
+      durationMinutes: parseMinutesBetween(entryAt, exitAt),
+    }
+    updateMonthRecords((records) => [newRecord, ...records])
+    setManualEntryAt('')
+    setManualExitAt('')
+    setNotice(`수동 기록 추가 — ${formatMinutes(newRecord.durationMinutes)}`)
+  }
+
+  const startEdit = (record) => {
+    setEditingRecordId(record.id)
+    setEditingEntryAt(toDatetimeLocalValue(record.entryAt))
+    setEditingExitAt(toDatetimeLocalValue(record.exitAt))
+  }
+
+  const handleSaveEdit = () => {
+    if (!editingRecordId || !editingEntryAt || !editingExitAt) return
+    const nextEntry = new Date(editingEntryAt)
+    const nextExit = new Date(editingExitAt)
+    if (nextEntry >= nextExit) {
+      setNotice('수정 시에도 출차 시간이 더 늦어야 해.')
+      return
+    }
+    updateMonthRecords((records) =>
+      records.map((record) =>
+        record.id === editingRecordId
+          ? {
+              ...record,
+              entryAt: nextEntry.toISOString(),
+              exitAt: nextExit.toISOString(),
+              durationMinutes: parseMinutesBetween(nextEntry, nextExit),
+            }
+          : record,
+      ),
+    )
+    setEditingRecordId(null)
+    setEditingEntryAt('')
+    setEditingExitAt('')
+    setNotice('기록을 수정했어.')
+  }
+
+  const handleDeleteRecord = (id) => {
+    updateMonthRecords((records) => records.filter((record) => record.id !== id))
+    if (editingRecordId === id) {
+      setEditingRecordId(null)
+      setEditingEntryAt('')
+      setEditingExitAt('')
+    }
+    setNotice('기록을 삭제했어.')
+  }
+
+  const handleExportCsv = () => {
+    downloadCsv(`parking-${currentMonthKey}.csv`, sortedMonthlyRecords)
+    setNotice('CSV로 내보냈어.')
   }
 
   const handleReset = () => {
     setAppState(createInitialState())
+    setEditingRecordId(null)
+    setEditingEntryAt('')
+    setEditingExitAt('')
     setNotice('모든 기록을 초기화했어.')
   }
 
@@ -119,8 +231,8 @@ function App() {
           <span className="eyebrow">0329 Parking Utility</span>
           <h1>주차 남은 시간 계산기</h1>
           <p>
-            입차와 출차 버튼만 눌러서 월 90시간 주차 사용량을 관리하는 웹앱이야.
-            GitHub Pages에 올려도 바로 쓸 수 있게 localStorage 기반으로 만들었어.
+            입차와 출차를 빠르게 기록하고, 수동 입력·수정·삭제·CSV 내보내기까지 가능한 실사용형 버전이야.
+            GitHub Pages에 배포해도 바로 쓸 수 있게 localStorage 기반으로 만들었어.
           </p>
         </div>
 
@@ -177,6 +289,24 @@ function App() {
             </div>
           </div>
 
+          <form className="manual-form" onSubmit={handleManualAdd}>
+            <div className="section-subhead">
+              <h3>수동 시간 입력</h3>
+              <span>지난 기록도 추가 가능</span>
+            </div>
+            <div className="manual-grid">
+              <label>
+                <span>입차 시간</span>
+                <input type="datetime-local" value={manualEntryAt} onChange={(event) => setManualEntryAt(event.target.value)} />
+              </label>
+              <label>
+                <span>출차 시간</span>
+                <input type="datetime-local" value={manualExitAt} onChange={(event) => setManualExitAt(event.target.value)} />
+              </label>
+            </div>
+            <button className="ghost-button full" type="submit">수동 기록 추가</button>
+          </form>
+
           {notice ? <p className="notice-text">{notice}</p> : null}
         </article>
 
@@ -186,24 +316,57 @@ function App() {
               <p className="mini-label">HISTORY</p>
               <h2>{currentMonthKey} 기록</h2>
             </div>
-            <span className="helper-chip">localStorage 저장</span>
+            <div className="history-actions">
+              <span className="helper-chip">월 변경 자동 분리</span>
+              <button className="ghost-button compact" type="button" onClick={handleExportCsv} disabled={sortedMonthlyRecords.length === 0}>
+                CSV 내보내기
+              </button>
+            </div>
           </div>
 
-          {monthlyRecords.length === 0 ? (
+          {sortedMonthlyRecords.length === 0 ? (
             <div className="empty-state">
               <p>아직 이번 달 주차 기록이 없어.</p>
-              <span>입차 버튼부터 눌러서 시작하면 돼.</span>
+              <span>입차 버튼부터 누르거나 수동으로 입력하면 돼.</span>
             </div>
           ) : (
             <div className="record-list">
-              {monthlyRecords.map((record) => (
-                <article key={record.id} className="record-card">
-                  <div className="record-top">
-                    <strong>{formatMinutes(record.durationMinutes)}</strong>
-                    <span>{formatDateTime(record.entryAt)} → {formatDateTime(record.exitAt)}</span>
-                  </div>
-                </article>
-              ))}
+              {sortedMonthlyRecords.map((record) => {
+                const isEditing = editingRecordId === record.id
+                return (
+                  <article key={record.id} className="record-card">
+                    {isEditing ? (
+                      <div className="edit-box">
+                        <div className="manual-grid">
+                          <label>
+                            <span>입차 시간</span>
+                            <input type="datetime-local" value={editingEntryAt} onChange={(event) => setEditingEntryAt(event.target.value)} />
+                          </label>
+                          <label>
+                            <span>출차 시간</span>
+                            <input type="datetime-local" value={editingExitAt} onChange={(event) => setEditingExitAt(event.target.value)} />
+                          </label>
+                        </div>
+                        <div className="record-actions">
+                          <button className="ghost-button compact" type="button" onClick={handleSaveEdit}>저장</button>
+                          <button className="ghost-button compact" type="button" onClick={() => setEditingRecordId(null)}>취소</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="record-top">
+                          <strong>{formatMinutes(record.durationMinutes)}</strong>
+                          <span>{formatDateTime(record.entryAt)} → {formatDateTime(record.exitAt)}</span>
+                        </div>
+                        <div className="record-actions">
+                          <button className="ghost-button compact" type="button" onClick={() => startEdit(record)}>수정</button>
+                          <button className="danger-button compact" type="button" onClick={() => handleDeleteRecord(record.id)}>삭제</button>
+                        </div>
+                      </>
+                    )}
+                  </article>
+                )
+              })}
             </div>
           )}
         </article>
